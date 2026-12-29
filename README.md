@@ -8,6 +8,22 @@ A Windows desktop app that watches product prices on **Hotline.ua** and **E-Kata
 - English and Ukrainian interface.
 - Built-in updates from this repository.
 
+## Screenshots
+
+**All products at a glance** — lowest price, best shop and 24-hour change
+
+![Products page: tracked products with lowest price, best offer and 24-hour change](docs/images/products.png)
+
+**Product page** — price history, target price and the cheapest offers
+
+![Product page: price history chart, target price and cheapest offers](docs/images/details.png)
+
+| Alerts & activity | Settings |
+| --- | --- |
+| ![Alerts page: list of sent price alerts](docs/images/alerts.png) | ![Settings page: schedule, Telegram alerts and quiet hours](docs/images/settings.png) |
+
+<sub>Screenshots use demo data.</sub>
+
 ## Download
 
 Get **`Price Monitor Portable vX.Y.Z.exe`** from the [latest release](https://github.com/eclectique/PriceMonitor/releases/latest).
