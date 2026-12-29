@@ -10,7 +10,7 @@ A Windows desktop app that watches product prices on **Hotline.ua** and **E-Kata
 
 ## Download
 
-Get **`Price Monitor Portable vX.Y.Z.exe`** from the [latest release](https://github.com/eclectique/price-monitor/releases/latest).
+Get **`Price Monitor Portable vX.Y.Z.exe`** from the [latest release](https://github.com/eclectique/PriceMonitor/releases/latest).
 
 Requirements: Windows 10 or 11 with Microsoft Edge installed. No Python or installer needed.
 
@@ -29,10 +29,35 @@ Price Monitor checks this repository for new releases **every day** or **every w
 To verify a download by hand:
 
 ```powershell
-Get-FileHash ".\Price Monitor Portable v3.3.4.exe" -Algorithm SHA256
+Get-FileHash ".\Price Monitor Portable vX.Y.Z.exe" -Algorithm SHA256
 ```
 
 and compare it with the SHA-256 in the release notes.
+
+## Source code
+
+Everything is in [`source`](source): `monitor.py` (checks, alerts, data), `pm_ui.py` (window), `pm_features.py` (shared logic), `pm_update.py` (updater).
+
+Run from source (Windows, Python 3.12, Microsoft Edge):
+
+```powershell
+pip install -r source/requirements.txt
+python source/monitor.py --settings
+```
+
+Run the tests (they use a temporary folder, no browser and no network):
+
+```powershell
+python -m unittest discover -s source/tests
+```
+
+Build the EXE (needs [uv](https://docs.astral.sh/uv/)):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File source/build_release.ps1
+```
+
+When run from source, the app keeps its data in `data` next to the `source` folder.
 
 ## Changes
 

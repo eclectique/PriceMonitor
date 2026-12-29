@@ -1,5 +1,55 @@
 # Changelog
 
+## 3.3.6 — 2026-12-29
+
+Reliability release: monitoring no longer stops silently, and alerts no longer get lost.
+
+**Monitoring**
+
+- One failed write of a data file (antivirus, backup tool, full disk) used to stop monitoring for good while the window still said "Monitoring is on". Checks now continue, retry on their own, and the status card says when the last check failed.
+- Saving settings no longer postpones the next check, and a check that falls during a backup or restore runs right after it.
+- **Stop** followed by **Check now** no longer cancels the stop.
+
+**Alerts**
+
+- When two or more products changed in one check, no Windows notification appeared. Now there is one with all of them.
+- Changes found before you press **Stop** are still reported; before, they were lost.
+- The first snapshot of a new product is sent even if another product changed in the same check.
+- If Telegram is unreachable, the alert is kept and sent with a later check. Alerts held for quiet hours leave the queue only after they were delivered.
+- Target-price, drop and new-low alerts work even while one of the product's sites is failing.
+- The same site error is reported once, not on every check.
+- "Send again" tells you if the message was not sent.
+- Quiet hours with the same start and end no longer mean "always silent"; wrong times are refused when you save.
+
+**Prices and products**
+
+- "55.000" and "55,000" in the target price mean 55 000, not 55.
+- "0 = Off" for anomaly protection really turns it off.
+- Prices of a source you turned off no longer count as the current lowest price.
+- An open history CSV in Excel no longer makes a check fail; the rows are added later.
+- Links without `https://` are accepted, and a link cannot be added twice by editing another one.
+- CSV import keeps the price history of existing links, handles On/Off per link, files saved by Ukrainian Excel and names with line breaks.
+- A product keeps its settings after its last link is removed.
+
+**Data safety**
+
+- Settings are written safely and have a last-good copy. A damaged settings file is kept aside and restored from that copy instead of being replaced by defaults.
+- A failed restore puts your current data back.
+- Text from web pages can no longer run as a formula when you open the CSV in Excel.
+- Saved debug pages are limited to the newest five per kind and are not included in backups.
+- Files you deleted from the data folder no longer come back at the next start.
+
+**Other**
+
+- Templates: nested `{{#if}}` blocks work, and a deeply nested loop can no longer freeze the app.
+- Mixed English and Ukrainian texts are fixed in both languages; release dates show local time.
+- Closing the update window during a download cancels the update.
+- The source code and its tests are now in this repository.
+
+## 3.3.5 — 2026-10-27
+
+- Errors are orange in Alerts & activity, product rows, source details and the error banner. Price drops remain red and price rises remain green.
+
 ## 3.3.4 — 2026-10-20
 
 Sharp text on scaled displays, clearer price colours.

@@ -1,0 +1,18 @@
+# Runtime data (settings hold the Telegram token) and backups
+/data/
+/backups/
+/updates/
+/app/
+*.zip
+*.log
+
+# Build output
+/.build/
+/.buildenv/
+/Price_Monitor_Portable_v*/
+*.exe
+
+# Python
+__pycache__/
+.ruff_cache/
+.venv/
