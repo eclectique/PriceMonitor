@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.3.7 — 2026-12-29
+
+Speed release: price checks take less than half the time, and the window opens about twice as fast.
+
+**Price checks**
+
+- Prices are read as soon as they are on the page instead of after fixed pauses: one product on both sites took 4.7 s instead of 11.4 s on the test PC. Pages that look unusual (a bot check, an incomplete list) are still given time to finish loading.
+- E-Katalog: when the list is sorted by price and already has enough shops, the rest of the list is no longer loaded.
+- Fixed: for E-Katalog links ending in `.htm`, cheap shops could be missed on products with many offers, because that page is not sorted by price. The app now reads the product's sorted price list, so such products may show a one-time price change.
+
+**Window**
+
+- The Products page appears first; the other pages are prepared in the background while you are not using the app.
+
 ## 3.3.6 — 2026-12-29
 
 Reliability release: monitoring no longer stops silently, and alerts no longer get lost.

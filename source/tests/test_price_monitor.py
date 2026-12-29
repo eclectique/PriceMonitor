@@ -4,6 +4,7 @@ The app keeps its data next to the source folder and imports older data from %LO
 on its first start, so the tests run on a copy of the source in a temporary folder with their
 own LOCALAPPDATA. No browser, network, real settings or autostart entry is touched.
 """
+import contextlib
 import csv
 import json
 import os
@@ -505,6 +506,191 @@ class UpdaterTests(unittest.TestCase):
     def test_newer_version(self):
         self.assertTrue(f.is_newer_version("3.10.0", "3.9.9"))
         self.assertFalse(f.is_newer_version("3.3", "3.3.0"))
+
+
+class FakePage:
+    """Just enough of a Playwright page for the site readers. Waiting moves a fake clock."""
+
+    def __init__(self):
+        self.clock, self.url, self.opened = 0.0, "", []
+
+    def wait_for_timeout(self, ms):
+        self.clock += ms / 1000
+
+    def goto(self, url, **_):
+        self.opened.append(url)
+        self.url = self.redirects.get(url, url)
+        return mock.Mock(status=200)
+
+    def title(self):
+        return "Product"
+
+    def locator(self, _selector):
+        return mock.Mock(inner_text=lambda **_: "Product. " + self.body)
+
+    redirects, body = {}, ""
+
+
+class HotlinePage(FakePage):
+    def __init__(self, prices, declared=None, low=None, ready_after=0.0):
+        super().__init__()
+        self.rows = [{"shop": f"Shop{i}", "price": p, "url": "/go/price/1/"} for i, p in enumerate(prices)]
+        self.meta = {"rows": self.rows, "offer_count": declared or len(prices), "min_price": low or min(prices, default=0), "max_price": 0}
+        self.ready_after = ready_after
+
+    def evaluate(self, script):
+        if "readyState" in script:
+            return ["complete", bool(self.rows) and self.clock >= self.ready_after]
+        return self.meta
+
+
+class HotlineReadyTests(unittest.TestCase):
+    def read(self, page, top_n=5):
+        with mock.patch.object(m.time, "monotonic", lambda: page.clock):
+            return m._hotline_ready_offers(page, top_n, 60.0)
+
+    def test_finished_list_is_read_without_waiting(self):
+        page = HotlinePage([500, 510, 520, 530, 540, 550], declared=9)
+        offers, _ = self.read(page)
+        self.assertEqual([500, 510, 520], [o.price for o in offers[:3]])
+        self.assertEqual(0.0, page.clock)
+
+    def test_list_that_appears_later_is_waited_for(self):
+        page = HotlinePage([500, 510], ready_after=0.4)
+        self.assertEqual(2, len(self.read(page)[0]))
+        self.assertGreaterEqual(page.clock, 0.4)
+
+    def test_doubtful_lists_use_the_patient_path(self):
+        for name, page in {
+            "bot check": HotlinePage([]),
+            "cheapest offer missing": HotlinePage([510, 520, 530, 540, 550], low=500),
+            "few of many offers": HotlinePage([500, 510], declared=30),
+        }.items():
+            with self.subTest(name):
+                self.assertIsNone(self.read(page))
+                self.assertLess(page.clock, 3)
+
+
+class EkatalogPage(FakePage):
+    """Price list of three parts. order: how the site lists it once the price sort was clicked."""
+
+    def __init__(self, parts, sortable=True, sorted_parts=None):
+        super().__init__()
+        self.parts, self.sorted_parts, self.sortable = parts, sorted_parts, sortable
+        self.shown, self.old, self.more_clicks = 1, False, 0
+        self.body = f"Усі ціни {sum(map(len, parts))}"
+
+    def visible(self):
+        return [r for part in self.parts[:self.shown] for r in part]
+
+    def evaluate(self, script):
+        if "setAttribute" in script:
+            self.old = True
+        elif "order_=price" in script:
+            if not self.sortable:
+                return "missing"
+            self.parts, self.old = self.sorted_parts or self.parts, False
+            return "clicked"
+        elif "p_start_=" in script:
+            if self.shown >= len(self.parts):
+                return False
+            self.shown, self.more_clicks = self.shown + 1, self.more_clicks + 1
+            return True
+        elif "data-pm-old" in script:
+            return [len(self.visible()), len(self.visible()) if self.old else 0]
+        elif "shopClass" in script:
+            return [{"shopClass": f"shop-{s}", "shop": s, "title": s, "priceText": f"{p} грн.", "url": f"https://ek.ua/go/{s}/"} for s, p in self.visible()]
+        else:
+            return len(self.visible())
+
+
+class EkatalogReaderTests(unittest.TestCase):
+    PARTS = [[("A", 900), ("B", 950)], [("C", 700), ("D", 990)], [("E", 500), ("F", 800)]]
+    SORTED = [[("E", 500), ("C", 700)], [("F", 800), ("A", 900)], [("B", 950), ("D", 990)]]
+
+    def read(self, page, url="https://ek.ua/ua/prices/thing/", top_n=2):
+        context = mock.Mock(new_page=lambda: page)
+        with mock.patch.object(m, "_playwright_session", contextlib.nullcontext), \
+                mock.patch.object(m, "launch_headless_context", lambda *_: (mock.Mock(), context)), \
+                mock.patch.object(m, "_save_browser_state", lambda *_: None), \
+                mock.patch.object(m.time, "monotonic", lambda: page.clock):
+            return [(o.shop, o.price) for o in m.fetch_ekatalog_offers({"top_n": top_n}, url)]
+
+    def test_sorted_list_stops_once_it_has_enough_shops(self):
+        page = EkatalogPage(self.PARTS, sorted_parts=self.SORTED)
+        self.assertEqual([("E", 500), ("C", 700)], self.read(page))
+        self.assertEqual(0, page.more_clicks)
+        page = EkatalogPage(self.PARTS, sorted_parts=self.SORTED)
+        self.assertEqual([("E", 500), ("C", 700), ("F", 800)], self.read(page, top_n=3))
+        self.assertEqual(1, page.more_clicks)
+
+    def test_unsorted_list_is_read_to_the_end(self):
+        for name, page in {
+            "no sort control": EkatalogPage(self.PARTS, sortable=False),
+            "site ignores the order": EkatalogPage(self.PARTS),
+        }.items():
+            with self.subTest(name):
+                page.parts = [[("B", 950), ("A", 900)], *self.PARTS[1:]]
+                self.assertEqual([("E", 500), ("C", 700)], self.read(page))
+                self.assertEqual(2, page.more_clicks)
+
+    def test_product_link_reads_its_sortable_price_list(self):
+        page = EkatalogPage(self.PARTS, sorted_parts=self.SORTED)
+        self.read(page, "https://ek.ua/ua/SOME-THING-256GB.htm")
+        self.assertEqual(["https://ek.ua/ua/prices/some-thing-256gb/"], page.opened)
+
+    def test_price_list_that_leads_elsewhere_is_not_used(self):
+        page = EkatalogPage(self.PARTS, sortable=False)
+        page.redirects = {"https://ek.ua/ua/prices/thing/": "https://ek.ua/ua/list/122/"}
+        self.read(page, "https://ek.ua/ua/THING.htm")
+        self.assertEqual("https://ek.ua/ua/THING.htm", page.opened[-1])
+
+    def test_price_list_address(self):
+        self.assertEqual("https://ek.ua/prices/x-1/", m._ekatalog_price_list_url("https://ek.ua/X-1.htm"))
+        for url in ("https://ek.ua/ua/prices/x-1/", "https://ek.ua/ua/list/122/", "https://ek.ua/ua/X.htm?a=1", "https://ek.ua/ua/m/X.htm", ""):
+            self.assertEqual("", m._ekatalog_price_list_url(url), url)
+
+
+class WindowTests(AppTest):
+    def test_pages_are_built_later_without_losing_anything(self):
+        self.add("a", hotline("a"))
+        self.app.settings.update(interval_minutes=42, telegram_bot_token="1:keep", quiet_hours_start="21:15")
+        self.app.show_on_start = False
+        try:
+            self.app.build_gui()
+        except m.tk.TclError as e:
+            self.skipTest(f"no display: {e}")
+        root, ui, errors = self.app.root, self.app.ui, []
+        self.addCleanup(root.destroy)
+        root.report_callback_exception = lambda *a: errors.append(a[1])
+        self.assertEqual({"products"}, set(ui.pages))
+
+        # Saving works before the Settings page was ever opened.
+        saved = self.app.ui_collect_settings()
+        self.assertEqual((42.0, "1:keep", "21:15"), (float(saved["interval_minutes"]), saved["telegram_bot_token"], saved["quiet_hours_start"]))
+
+        # The log keeps refreshing although its page does not exist yet.
+        with mock.patch.object(root, "after") as after:
+            self.app.refresh_log_view()
+        after.assert_called_once()
+
+        # A page opened while it is being prepared is not built twice, and preparing changes nothing on screen.
+        steps = ui._prepare_pages()
+        next(steps)
+        ui.show_details("a")
+        self.assertEqual({"products", "details"}, set(ui.pages))
+        ui.show_page("products")
+        for _ in steps:
+            pass
+        self.assertEqual({"products", "details", "activity", "settings"}, set(ui.pages))
+        self.assertEqual(4, len(ui._holder.winfo_children()))
+        self.assertEqual("products", ui.page)
+        self.assertIs(ui.pages["products"], root.nametowidget(root.tk.splitlist(root.tk.call("winfo", "children", ui._holder))[-1]))
+        for name in ("settings", "activity", "products"):
+            ui.show_page(name)
+            root.update_idletasks()
+        self.assertEqual(saved, self.app.ui_collect_settings())
+        self.assertEqual([], errors)
 
 
 class SettingsFileTests(unittest.TestCase):

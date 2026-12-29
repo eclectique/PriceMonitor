@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import bisect
 import csv
+import ctypes
 import html
 import json
 import math
+import os
 import re
 import threading
 import time
@@ -745,14 +747,23 @@ class MainWindow:
         holder.grid(row=2, column=0, sticky="nsew")
         holder.rowconfigure(0, weight=1)
         holder.columnconfigure(0, weight=1)
-        self.pages = {
-            "products": self._build_products(holder),
-            "details": self._build_details(holder),
-            "activity": self._build_activity(holder),
-            "settings": self._build_settings(holder),
+        # Only Products is built now, so the window appears sooner. The other pages are prepared
+        # while the window is idle (_warm_step) or built at once if they are opened before that.
+        self._holder = holder
+        self._page_builders: dict[str, Callable[[tk.Misc], tk.Frame]] = {
+            "products": self._build_products,
+            "details": self._build_details,
+            "activity": self._build_activity,
+            "settings": self._build_settings,
         }
-        for frame in self.pages.values():
-            frame.grid(row=0, column=0, sticky="nsew")
+        self.pages: dict[str, tk.Frame] = {}
+        self._prepared: dict[str, tk.Frame] = {}  # built in the background, not placed yet
+        self._warm_steps: Any = None
+        self._last_input = 0.0
+        for event in ("<Motion>", "<Button>", "<KeyPress>", "<MouseWheel>"):
+            root.bind(event, self._note_input, add="+")
+        self._init_settings_vars()
+        self._ensure_page("products")
         app.main_notebook = _PageSwitcher(self)
         app.main_canvas = None
         root.bind("<Map>", self._on_map, add="+")
@@ -760,9 +771,77 @@ class MainWindow:
         root.after(4000, self.maybe_popup_update)
         self.show_page("products")
 
-    def show_page(self, name: str) -> None:
+    def _ensure_page(self, name: str) -> None:
         if name not in self.pages:
+            self._place_page(name, self._prepared.pop(name, None) or self._page_builders[name](self._holder))
+
+    def _place_page(self, name: str, frame: tk.Frame, behind: bool = False) -> None:
+        """Lay a new page out in one go. Redraws of the page area are muted meanwhile: drawing
+        every control as it appears takes longer than the layout itself."""
+        user32 = ctypes.windll.user32 if os.name == "nt" and self.pages and self.app._window_visible() else None
+        area = self._holder.winfo_id() if user32 else 0
+        if user32:
+            user32.SendMessageW(area, 0x000B, 0, 0)  # WM_SETREDRAW off
+        try:
+            frame.grid(row=0, column=0, sticky="nsew")
+            if behind:
+                frame.lower()
+            self.pages[name] = frame
+            if user32:
+                self.app.root.update_idletasks()
+        finally:
+            if user32:
+                user32.SendMessageW(area, 0x000B, 1, 0)
+                user32.RedrawWindow(area, None, None, 0x0001 | 0x0004 | 0x0080)  # invalidate, erase, all children
+
+    def _note_input(self, _event=None) -> None:
+        self._last_input = time.monotonic()
+
+    def _prepare_pages(self):
+        """Generator: one short piece of work per step."""
+        for name in ("details", "settings", "activity"):
+            if name in self.pages:
+                continue
+            frame = self._prepared[name] = self._page_builders[name](self._holder)
+            yield
+            queue_, started = [frame], time.monotonic()
+            while queue_ and name in self._prepared:
+                widget = queue_.pop()
+                try:
+                    widget.winfo_id()  # creates the native control now instead of when the page opens
+                    queue_.extend(widget.winfo_children())
+                except tk.TclError:
+                    continue
+                if time.monotonic() - started > 0.015:
+                    yield
+                    started = time.monotonic()
+            if name in self._prepared:
+                self._place_page(name, self._prepared.pop(name), behind=True)
+            yield
+
+    def _warm_step(self) -> None:
+        """Prepare the unopened pages while the window is visible and the user is not doing anything."""
+        if len(self.pages) == len(self._page_builders) or not self.app._window_visible():
+            return  # <Map> starts it again
+        if time.monotonic() - self._last_input < 0.7:
+            self._debounce("warm", 400, self._warm_step)
+            return
+        if self._warm_steps is None:
+            self._warm_steps = self._prepare_pages()
+        try:
+            next(self._warm_steps)
+        except StopIteration:
+            return
+        except Exception as e:
+            # Not critical: the page is built when it is opened.
+            self.m.log(f"Preparing pages in the background stopped: {type(e).__name__}: {e}")
+            return
+        self._debounce("warm", 15, self._warm_step)
+
+    def show_page(self, name: str) -> None:
+        if name not in self._page_builders:
             name = "products"
+        self._ensure_page(name)
         self.page = name
         self.pages[name].tkraise()
         nav_key = "products" if name == "details" else name
@@ -1311,9 +1390,13 @@ class MainWindow:
     def log_visible(self) -> bool:
         return self.page == "activity" and self._activity_mode == "log"
 
-    def _on_map(self, _event=None) -> None:
+    def _on_map(self, event=None) -> None:
+        if event is not None and event.widget is not self.app.root:
+            return  # also delivered for every control inside the window
         if getattr(self, "_stale", False):
             self._debounce("stale", 50, self.app.refresh_targets_tree)
+        if len(self.pages) < len(self._page_builders):
+            self._debounce("warm", 1200, self._warm_step)
 
     def refresh_products(self) -> None:
         app, m = self.app, self.m
@@ -2058,7 +2141,9 @@ class MainWindow:
         self.app.resend_notification(row, self.app.root, lambda: self.refresh_activity(force=True))
 
     # ================================================================ SETTINGS
-    def _build_settings(self, parent: tk.Misc) -> tk.Frame:
+    def _init_settings_vars(self) -> None:
+        """Values behind the Settings page. They exist from the start: saving and restoring use them
+        even if the page itself was never opened."""
         app, m = self.app, self.m
         st = app.current_settings()
         v = app.vars
@@ -2096,6 +2181,9 @@ class MainWindow:
         app.update_manifest_url_data = str(st.get("update_manifest_url", "") or "")
         app.telegram_status_var = tk.StringVar(value="")
 
+    def _build_settings(self, parent: tk.Misc) -> tk.Frame:
+        app, m = self.app, self.m
+        v = app.vars
         outer = tk.Frame(parent, bg=BG)
         outer.rowconfigure(1, weight=1)
         outer.columnconfigure(0, weight=1)

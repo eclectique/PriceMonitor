@@ -65,7 +65,7 @@ except Exception:
 APP_NAME = "Price Monitor"
 LEGACY_APP_NAME = "Hotline EcoFlow Monitor"
 DISPLAY_NAME = "Price Monitor"
-APP_VERSION = "3.3.6"
+APP_VERSION = "3.3.7"
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 # Frozen (PyInstaller) builds read bundled resources from _MEIPASS and keep runtime
 # data next to the EXE in ./app, so the program folder itself stays clean.
@@ -1614,6 +1614,45 @@ def _hotline_strict_dom_fallback(page) -> list[Offer]:
     return sorted(merged.values(), key=lambda o: (o.price, o.shop.lower()))
 
 
+def _hotline_list_complete(offers: list[Offer], meta: dict, top_n: int) -> bool:
+    """True when the seller list in the page is final: it holds the cheapest price the page
+    itself declares, and either enough shops or every declared offer."""
+    try:
+        low = int(round(float(meta.get("min_price") or 0)))
+        declared = int(meta.get("offer_count") or 0)
+        rows = len(meta.get("rows") or [])
+    except (TypeError, ValueError):
+        return False
+    if not offers or low <= 0 or offers[0].price != low:
+        return False
+    return len(offers) >= top_n or 0 < declared <= rows
+
+
+def _hotline_ready_offers(page, top_n: int, timeout_seconds: float, cancel_event: Optional[threading.Event] = None) -> Optional[tuple[list[Offer], dict]]:
+    """Read the sellers as soon as the page has them. None: not a normal product page, use the patient path."""
+    deadline = time.monotonic() + timeout_seconds
+    loaded_at: Optional[float] = None
+    while time.monotonic() < deadline:
+        raise_if_check_cancelled(cancel_event)
+        try:
+            state, has_list = page.evaluate(
+                "() => { const s = window.__NUXT__ && window.__NUXT__.state, p = s && s.product;"
+                " return [document.readyState, !!(p && p.offers && Array.isArray(p.offers.edges) && p.offers.edges.length)]; }"
+            )
+        except Exception:
+            state, has_list = "loading", False  # the document is being replaced
+        if has_list:
+            offers, meta = _hotline_nuxt_offers(page)
+            if _hotline_list_complete(offers, meta, top_n):
+                return offers, meta
+        if state != "loading":
+            loaded_at = loaded_at if loaded_at is not None else time.monotonic()
+            if time.monotonic() - loaded_at > 1.0:
+                return None
+        page.wait_for_timeout(250 if has_list else 50)
+    return None
+
+
 def fetch_hotline_offers(settings: dict, url: str, cancel_event: Optional[threading.Event] = None) -> list[Offer]:
     url = str(url or "").strip()
     channel = str(settings.get("browser_channel", "msedge"))
@@ -1626,25 +1665,28 @@ def fetch_hotline_offers(settings: dict, url: str, cancel_event: Optional[thread
         browser, context = launch_headless_context(p, settings)
         try:
             page = context.new_page()
-            resp = page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            resp = page.goto(url, wait_until="commit", timeout=60000)
             raise_if_check_cancelled(cancel_event)
             log(f"Hotline navigation: HTTP={resp.status if resp else 'n/a'}, url={page.url}")
-            page.wait_for_timeout(900)
-            if not wait_for_hotline_challenge(page, challenge_wait, cancel_event):
-                html, png = maybe_save_debug_artifacts(settings, page, "hotline-verification")
-                detail = f"; debug={html}/{png}" if html or png else ""
-                raise RuntimeError(tr_app(f"Hotline's bot check did not finish in {challenge_wait:.0f} s", f"Перевірка Hotline на бота не завершилась за {challenge_wait:.0f} с") + detail)
-            try:
-                page.wait_for_load_state("networkidle", timeout=12000)
-            except PlaywrightTimeoutError:
-                pass
-            raise_if_check_cancelled(cancel_event)
-            page.wait_for_timeout(600)
+            ready = _hotline_ready_offers(page, top_n, 60.0, cancel_event)
+            if ready is None:
+                # A bot check, or a page whose list does not match its own summary: let it finish loading.
+                page.wait_for_load_state("domcontentloaded", timeout=60000)
+                if not wait_for_hotline_challenge(page, challenge_wait, cancel_event):
+                    html, png = maybe_save_debug_artifacts(settings, page, "hotline-verification")
+                    detail = f"; debug={html}/{png}" if html or png else ""
+                    raise RuntimeError(tr_app(f"Hotline's bot check did not finish in {challenge_wait:.0f} s", f"Перевірка Hotline на бота не завершилась за {challenge_wait:.0f} с") + detail)
+                try:
+                    page.wait_for_load_state("networkidle", timeout=12000)
+                except PlaywrightTimeoutError:
+                    pass
+                raise_if_check_cancelled(cancel_event)
+                page.wait_for_timeout(600)
             raise_if_check_cancelled(cancel_event)
             range_hint = _hotline_header_range(page)
             if range_hint:
                 log(f"Hotline header range: {range_hint[0]}..{range_hint[1]} UAH")
-            offers, meta = _hotline_nuxt_offers(page)
+            offers, meta = ready if ready is not None else _hotline_nuxt_offers(page)
             if range_hint:
                 offers = [o for o in offers if range_hint[0] <= o.price <= range_hint[1]]
             if len(offers) < top_n:
@@ -1696,6 +1738,85 @@ def _norm_variant(value: str) -> str:
     value = (value or "").lower().replace("×", "x").replace("–", "-").replace("—", "-")
     value = re.sub(r"[^a-zа-яіїєґ0-9]+", " ", value, flags=re.I)
     return re.sub(r"\s+", " ", value).strip()
+
+
+_EKATALOG_PRODUCT_PATH_RE = re.compile(r"^(/(?:ua/)?)([A-Za-z0-9_-]+)\.html?$", re.I)
+
+
+def _ekatalog_price_list_url(url: str) -> str:
+    """Price-list page of a product link (/ua/NAME.htm -> /ua/prices/name/), "" for any other link.
+
+    The product page lists shops in the site's own order, a few at a time; the price list can be sorted by price.
+    """
+    try:
+        parts = urlsplit(str(url or ""))
+    except ValueError:
+        return ""
+    m = _EKATALOG_PRODUCT_PATH_RE.match(parts.path)
+    if not m or parts.query:
+        return ""
+    return urlunsplit((parts.scheme, parts.netloc, f"{m.group(1)}prices/{m.group(2).lower()}/", "", ""))
+
+
+def _ekatalog_wait_rows(page, deadline: float, cancel_event: Optional[threading.Event] = None) -> int:
+    while True:
+        raise_if_check_cancelled(cancel_event)
+        rows = _ekatalog_dom_row_count(page)
+        if rows > 0 or time.monotonic() >= deadline:
+            return rows
+        page.wait_for_timeout(60)
+
+
+def _ekatalog_open(page, url: str, model_deadline: float, wait_page: float, cancel_event: Optional[threading.Event] = None):
+    """Open the sortable price list of a product link when it exists, otherwise the link itself."""
+    list_url = _ekatalog_price_list_url(url)
+    if list_url:
+        try:
+            resp = page.goto(list_url, wait_until="domcontentloaded", timeout=30000)
+            # A redirect elsewhere would be another product or a category: never read prices from it.
+            same_page = urlsplit(page.url).path.rstrip("/").lower() == urlsplit(list_url).path.rstrip("/").lower()
+            if resp is not None and resp.status < 400 and same_page and _ekatalog_wait_rows(page, min(model_deadline, time.monotonic() + 3.0), cancel_event) > 0:
+                return resp
+            log(f"E-Katalog: no price list at {list_url}; reading the product page")
+        except CheckCancelled:
+            raise
+        except Exception as e:
+            log(f"E-Katalog price list warning: {type(e).__name__}: {trim(str(e), 200)}")
+    resp = page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    _ekatalog_wait_rows(page, min(model_deadline, time.monotonic() + wait_page), cancel_event)
+    return resp
+
+
+def _ekatalog_sort_by_price(page, model_deadline: float, load_wait: float, cancel_event: Optional[threading.Event] = None) -> tuple[str, bool]:
+    """Ask for cheapest-first order. Returns (action, sorted): sorted only once the list was really replaced."""
+    action = "missing"
+    for wait in (1.5, load_wait):  # the first click can come before the page's own script is ready
+        try:
+            page.evaluate("() => document.querySelectorAll('table.where-buy-table tr').forEach(r => r.setAttribute('data-pm-old', '1'))")
+        except Exception:
+            pass
+        action = _ekatalog_click_price_sort(page)
+        if action != "clicked":
+            return action, action == "already"
+        deadline = min(model_deadline, time.monotonic() + wait)
+        while time.monotonic() < deadline:
+            raise_if_check_cancelled(cancel_event)
+            try:
+                rows, old = page.evaluate(
+                    "() => { const q = 'table.where-buy-table tr[class*=\"shop-\"]';"
+                    " return [document.querySelectorAll(q).length, document.querySelectorAll(q + '[data-pm-old]').length]; }"
+                )
+            except Exception:
+                rows, old = 0, 0  # the click can also be a normal navigation
+            if rows > 0 and old == 0:
+                return action, True
+            page.wait_for_timeout(60)
+    return action, False
+
+
+def _ekatalog_rows_ascending(rows: list[dict]) -> bool:
+    prices = [v for v in (_ekatalog_price_from_currency_text(str(r.get("priceText") or "")) for r in rows if isinstance(r, dict)) if v is not None]
+    return bool(prices) and prices == sorted(prices)
 
 
 def _ekatalog_dom_row_count(page) -> int:
@@ -1866,10 +1987,9 @@ def fetch_ekatalog_offers(settings: dict, url: str, cancel_event: Optional[threa
         browser, context = launch_headless_context(p, settings)
         try:
             page = context.new_page()
-            resp = page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            resp = _ekatalog_open(page, url, model_deadline, wait_page, cancel_event)
             raise_if_check_cancelled(cancel_event)
             log(f"E-Katalog navigation: HTTP={resp.status if resp else 'n/a'}, url={page.url}")
-            page.wait_for_timeout(700)
             try: title = page.title()
             except Exception: title = ""
             try: body = page.locator("body").inner_text(timeout=5000)[:16000]
@@ -1880,30 +2000,9 @@ def fetch_ekatalog_offers(settings: dict, url: str, cancel_event: Optional[threa
             log(f"E-Katalog page title: {trim(title, 160)}")
 
             declared = _ekatalog_declared_offer_count(page)
-            wait_deadline = min(model_deadline, time.monotonic() + wait_page)
-            while time.monotonic() < wait_deadline and _ekatalog_dom_row_count(page) <= 0:
-                raise_if_check_cancelled(cancel_event)
-                page.wait_for_timeout(250)
-
             before_sort = _ekatalog_dom_row_count(page)
-            sort_action = _ekatalog_click_price_sort(page)
-            if sort_action == "clicked":
-                # E-Katalog can implement this control either as AJAX or as a
-                # normal navigation to ...order_=price.  Give both paths time to
-                # settle before reading seller rows (same intent as v5.5.9's
-                # Selenium page_source wait loop).
-                try:
-                    page.wait_for_load_state("domcontentloaded", timeout=int(load_wait * 1000))
-                except Exception:
-                    pass
-                page.wait_for_timeout(900)
-                sort_deadline = min(model_deadline, time.monotonic() + load_wait)
-                while time.monotonic() < sort_deadline:
-                    raise_if_check_cancelled(cancel_event)
-                    if _ekatalog_dom_row_count(page) > 0:
-                        break
-                    page.wait_for_timeout(250)
-            log(f"E-Katalog: sort={sort_action}; rows={before_sort}->{_ekatalog_dom_row_count(page)}; declared={declared or '?'}; url={page.url}")
+            sort_action, sorted_list = _ekatalog_sort_by_price(page, model_deadline, load_wait, cancel_event)
+            log(f"E-Katalog: sort={sort_action}, applied={sorted_list}; rows={before_sort}->{_ekatalog_dom_row_count(page)}; declared={declared or '?'}; url={page.url}")
 
             all_rows: dict[tuple[str, str, str, str], dict] = {}
 
@@ -1927,6 +2026,8 @@ def fetch_ekatalog_offers(settings: dict, url: str, cancel_event: Optional[threa
                 raise_if_check_cancelled(cancel_event)
                 if declared is not None and scanned >= declared:
                     break
+                if sorted_list and valid >= top_n and _ekatalog_rows_ascending(_ekatalog_dom_rows(page)):
+                    break  # cheapest first: every shop still to load costs at least as much
                 prev_dom = _ekatalog_dom_row_count(page)
                 prev_scanned = scanned
                 if not _ekatalog_click_more(page):
@@ -1935,7 +2036,7 @@ def fetch_ekatalog_offers(settings: dict, url: str, cancel_event: Optional[threa
                 growth_deadline = min(model_deadline, time.monotonic() + load_wait)
                 while time.monotonic() < growth_deadline:
                     raise_if_check_cancelled(cancel_event)
-                    page.wait_for_timeout(250)
+                    page.wait_for_timeout(60)
                     if _ekatalog_dom_row_count(page) > prev_dom:
                         break
                 valid, scanned, rejected = merge_live()
@@ -4783,7 +4884,11 @@ class MonitorApp:
         except Exception: return False
 
     def refresh_log_view(self, reschedule: bool = True):
-        if not self.root or self.log_text is None: return
+        if not self.root: return
+        if self.log_text is None:
+            # The log page is built when first opened; keep the refresh loop alive until then.
+            if reschedule: self.root.after(1500,self.refresh_log_view)
+            return
         ui=getattr(self,"ui",None)
         on_screen=self._window_visible() and (ui is None or ui.log_visible())
         if on_screen or not reschedule:

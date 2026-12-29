@@ -1,4 +1,4 @@
-PRICE MONITOR v3.3.6 — PORTABLE EXE
+PRICE MONITOR v3.3.7 — PORTABLE EXE
 ===================================
 
 Запуск:
