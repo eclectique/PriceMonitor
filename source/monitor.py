@@ -65,7 +65,7 @@ except Exception:
 APP_NAME = "Price Monitor"
 LEGACY_APP_NAME = "Hotline EcoFlow Monitor"
 DISPLAY_NAME = "Price Monitor"
-APP_VERSION = "3.3.7"
+APP_VERSION = "3.4.0"
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 # Frozen (PyInstaller) builds read bundled resources from _MEIPASS and keep runtime
 # data next to the EXE in ./app, so the program folder itself stays clean.
@@ -3703,15 +3703,7 @@ class MonitorApp:
 
     def _selected_product(self) -> Optional[dict]:
         ui = getattr(self, "ui", None)
-        if ui is not None and ui.page == "details" and ui.detail_pid:
-            pid = str(ui.detail_pid)
-        else:
-            if self.targets_tree is None:
-                return None
-            sel = self.targets_tree.selection()
-            if not sel:
-                return None
-            pid = str(sel[0])
+        pid = str(ui.detail_pid or "") if ui is not None else ""
         for p in self.products_data:
             if str(p.get("id")) == pid:
                 return p
@@ -3915,7 +3907,10 @@ class MonitorApp:
             source = detect_source(url); url = normalize_url(url)
             if any(normalize_url(str(t.get("url", ""))) == url for t in self.targets_data):
                 raise ValueError(self.t("This link has already been added", "Це посилання вже додане"))
+            # One product is always selected, so ask only when the link could be its missing second site.
             product = self._selected_product()
+            if product is not None and any(str(t.get("source")) == source for t in self._product_targets(str(product.get("id")))):
+                product = None
             if product is not None and messagebox:
                 attach = self.ask_yes_no(self.t(f"Add {source_label(source)} as a source of the selected product:\n\n{product.get('name')}?\n\nNo creates a separate product.", f"Додати {source_label(source)} як джерело до вибраного товару:\n\n{product.get('name')}?\n\n«Ні» створить окремий товар."), parent=self.root)
                 if not attach:
@@ -4068,7 +4063,7 @@ class MonitorApp:
         win=tk.Toplevel(self.root); win.title(f"{self.t('Sources','Джерела')} — {p.get('name')}"); win.geometry(f"{ui_px(820)}x{ui_px(420)}"); win.transient(self.root); set_tk_window_icon(win)
         frame=ttk.Frame(win,padding=10); frame.pack(fill="both",expand=True)
         tree=ttk.Treeview(frame,columns=("on","notify","source","health","last","url"),show="headings",height=10,selectmode="browse")
-        for c,txt,w in (("on",self.t("On","Увімк."),45),("notify",self.t("Notify","Сповіщ."),58),("source",self.t("Source","Джерело"),110),("health",self.t("Health","Стан"),90),("last",self.t("Last success","Останній успіх"),165),("url","URL",360)):
+        for c,txt,w in (("on",self.t("On","Увімк."),45),("notify",self.t("Notify","Сповіщ."),58),("source",self.t("Source","Джерело"),110),("health",self.t("Health","Стан"),90),("last",self.t("Last success","Останній успіх"),205),("url","URL",360)):
             tree.heading(c,text=txt); tree.column(c,width=w,stretch=(c=="url"))
         tree.pack(fill="both",expand=True)
         def refresh():
@@ -4145,21 +4140,33 @@ class MonitorApp:
         refresh()
 
     def show_target_actions_menu(self, event):
-        if tk is None or self.targets_tree is None:return
-        row_id=self.targets_tree.identify_row(event.y)
-        if not row_id:return
-        self.targets_tree.selection_set(row_id); self.targets_tree.focus(row_id); p=self._selected_product()
-        if not p:return
-        menu=tk.Menu(self.targets_tree,tearoff=0)
-        menu.add_command(label=self.t("Disable","Вимкнути") if p.get("enabled",True) else self.t("Enable","Увімкнути"),command=self.ui_toggle_target)
-        menu.add_command(label=self.t("Notifications Off","Вимкнути сповіщення") if p.get("notify",True) else self.t("Notifications On","Увімкнути сповіщення"),command=self.ui_toggle_target_notify)
-        menu.add_command(label=self.t("Check this product now","Перевірити цей товар зараз"),command=self.ui_check_selected_product)
-        menu.add_separator(); menu.add_command(label=self.t("Edit product / thresholds","Редагувати товар / пороги"),command=self.ui_edit_product); menu.add_command(label=self.t("Sources…","Джерела…"),command=self.ui_manage_sources); menu.add_command(label=self.t("History…","Історія…"),command=self.ui_open_history); menu.add_command(label=self.t("Open","Відкрити"),command=self.ui_open_target)
-        menu.add_separator(); menu.add_command(label=self.t("Remove product","Видалити товар"),command=self.ui_remove_target)
-        try:menu.tk_popup(event.x_root,event.y_root)
+        """Right click in the product list."""
+        row_id = self.targets_tree.identify_row(event.y) if self.targets_tree is not None else ""
+        if not row_id:
+            return
+        self.targets_tree.selection_set(row_id)
+        menu = self.product_menu(self.targets_tree)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
         finally:
-            try:menu.grab_release()
-            except Exception:pass
+            menu.grab_release()
+
+    def product_menu(self, parent):
+        """Everything that can be done with the selected product."""
+        p = self._selected_product() or {}
+        menu = tk.Menu(parent, tearoff=0)
+        menu.add_command(label=self.t("Check this product now", "Перевірити цей товар зараз"), command=self.ui_check_selected_product)
+        menu.add_command(label=self.t("Open in browser", "Відкрити в браузері"), command=self.ui_open_target)
+        menu.add_separator()
+        menu.add_command(label=self.t("Edit product…", "Редагувати товар…"), command=self.ui_edit_product)
+        menu.add_command(label=self.t("Links to shops…", "Посилання на сайти…"), command=self.ui_manage_sources)
+        menu.add_command(label=self.t("Price history…", "Історія цін…"), command=self.ui_open_history)
+        menu.add_separator()
+        menu.add_command(label=self.t("Pause checks", "Призупинити перевірки") if p.get("enabled", True) else self.t("Resume checks", "Відновити перевірки"), command=self.ui_toggle_target)
+        menu.add_command(label=self.t("Turn alerts off", "Вимкнути сповіщення") if p.get("notify", True) else self.t("Turn alerts on", "Увімкнути сповіщення"), command=self.ui_toggle_target_notify)
+        menu.add_separator()
+        menu.add_command(label=self.t("Remove product…", "Видалити товар…"), command=self.ui_remove_target)
+        return menu
 
     @staticmethod
     def _csv_bool(value: str, default: bool = True) -> bool:
@@ -4546,14 +4553,14 @@ class MonitorApp:
 
             source_groups={}
             for dt,price,src,shop in pts: source_groups.setdefault(src,[]).append((dt,price,shop))
-            palette=["#2563eb","#16a34a","#dc2626","#9333ea"]
+            colours=[pm_ui.SOURCE_COLORS.get(src,pm_ui.OTHER_SOURCE) for src in sorted(source_groups)]
             for idx,(src,rows) in enumerate(sorted(source_groups.items())):
                 coords=[]
                 for dt,price,_shop in rows:
                     x=x0+(dt.timestamp()-t0)/span*plot_w; y=y1-(price-plot_lo)/pspan*plot_h; coords.extend((x,y))
-                if len(coords)>=4: canvas.create_line(*coords,fill=palette[idx%len(palette)],width=2,smooth=False)
-                elif coords: canvas.create_oval(coords[0]-2,coords[1]-2,coords[0]+2,coords[1]+2,fill=palette[idx%len(palette)],outline="")
-                canvas.create_text(x0+10+idx*120,14,text=source_label(src),anchor="w",fill=palette[idx%len(palette)])
+                if len(coords)>=4: canvas.create_line(*coords,fill=colours[idx],width=2,smooth=False)
+                elif coords: canvas.create_oval(coords[0]-2,coords[1]-2,coords[0]+2,coords[1]+2,fill=colours[idx],outline="")
+                canvas.create_text(x0+10+idx*120,14,text=source_label(src),anchor="w",fill=colours[idx])
             canvas.create_text(x0,y1+20,text=pts[0][0].strftime("%Y-%m-%d"),anchor="w",fill="#555"); canvas.create_text(x1,y1+20,text=pts[-1][0].strftime("%Y-%m-%d"),anchor="e",fill="#555")
         source_var.trace_add("write",draw); days_var.trace_add("write",draw); canvas.bind("<Configure>",draw)
         b=ttk.Frame(frm); b.pack(fill="x"); ttk.Button(b,text=self.t("Open history CSV","Відкрити CSV історії"),command=lambda:os.startfile(HISTORY_FILE) if os.name=="nt" and HISTORY_FILE.exists() else None).pack(side="left"); ttk.Button(b,text=self.t("Close","Закрити"),command=win.destroy).pack(side="right")
@@ -4656,7 +4663,7 @@ class MonitorApp:
         self.root.title(f"{DISPLAY_NAME} v{APP_VERSION}")
         set_tk_window_icon(self.root)
         # v3.1: freely resizable sidebar layout.  F11 toggles fullscreen, Esc leaves it.
-        width, height = ui_px(1240), ui_px(800)
+        width, height = ui_px(1360), ui_px(860)
         try:
             width = min(width, self.root.winfo_screenwidth() - 60)
             height = min(height, self.root.winfo_screenheight() - 80)
@@ -5088,8 +5095,8 @@ class MonitorApp:
         selected = tk.StringVar(value=display_labels[current["key"]])
         combo = ttk.Combobox(top, textvariable=selected, values=labels, state="readonly", width=34)
         combo.pack(side="left", padx=(8, 12))
-        ttk.Label(top, text=self.t("Telegram HTML is supported: <b>, <i>, <u>, <s>, <code>, <a href=…>", "Підтримується Telegram HTML: <b>, <i>, <u>, <s>, <code>, <a href=…>"), foreground="#666").pack(side="left")
         ttk.Button(top, text=self.t("Maximize / Restore", "Розгорнути / Відновити"), command=toggle_editor_maximized).pack(side="right", padx=(8,0))
+        ttk.Label(top, text=self.t("Telegram HTML is supported: <b>, <i>, <u>, <s>, <code>, <a href=…>", "Підтримується Telegram HTML: <b>, <i>, <u>, <s>, <code>, <a href=…>"), foreground="#666").pack(side="left")
         ttk.Label(top, text=self.t("F11 = fullscreen", "F11 = повний екран"), foreground="#666").pack(side="right", padx=(8,0))
 
         ph_var = tk.StringVar()
@@ -5132,7 +5139,7 @@ class MonitorApp:
         ph_tree.heading("meaning", text=self.t("Meaning", "Значення"))
         ph_tree.heading("example", text=self.t("Example", "Приклад"))
         ph_tree.column("token", width=160, stretch=False)
-        ph_tree.column("category", width=90, stretch=False)
+        ph_tree.column("category", width=115, stretch=False)
         ph_tree.column("meaning", width=360, stretch=True)
         ph_tree.column("example", width=250, stretch=True)
         ph_scroll = ttk.Scrollbar(ph_box, orient="vertical", command=ph_tree.yview)

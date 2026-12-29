@@ -1,5 +1,25 @@
 # Changelog
 
+## 3.4.0 — 2026-12-29
+
+New look: your products and the details of the selected one are now side by side in one window.
+
+**Products**
+
+- The list is on the left; the selected product is on the right with its price, target, lowest price, chart, offers, alerts and sources. There is no separate details page to open and close any more.
+- The chart shows your target price as a dashed line and names each site next to its line. Hotline is always green and E-Katalog amber, also in the price history window.
+- Folders and filters moved into the filter button inside the search field. Import, export and quit are in the "⋯" menu next to "Products".
+- Pasting a link asks whether it belongs to the selected product only when that product has no link to that site yet. Otherwise it is added as a new product straight away.
+- Up, Down, Home and End move through the list. A right click or the "⋯" button shows everything you can do with a product.
+
+**Window**
+
+- The menu is a narrow strip of icons; point at one to see its name. The dot above the settings icon shows whether monitoring is running.
+- New green colours for all pages and dialogs. Price rises are still green and price drops red.
+- Fixed: the "Maximize / Restore" button in the Telegram template editor and two table columns were cut off.
+
+Price checks, alerts, Telegram messages and your data are unchanged from 3.3.7.
+
 ## 3.3.7 — 2026-12-29
 
 Speed release: price checks take less than half the time, and the window opens about twice as fast.

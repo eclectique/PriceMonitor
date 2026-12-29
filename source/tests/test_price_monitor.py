@@ -652,17 +652,176 @@ class EkatalogReaderTests(unittest.TestCase):
 
 
 class WindowTests(AppTest):
-    def test_pages_are_built_later_without_losing_anything(self):
-        self.add("a", hotline("a"))
-        self.app.settings.update(interval_minutes=42, telegram_bot_token="1:keep", quiet_hours_start="21:15")
+    def open_window(self, visible=False):
+        """Build the window without showing it. visible: let it refresh as if it were on screen."""
         self.app.show_on_start = False
+        self.app.products_data = [dict(p) for p in self.app.settings["products"]]
+        self.app.targets_data = [dict(t) for t in self.app.settings["targets"]]
         try:
             self.app.build_gui()
         except m.tk.TclError as e:
             self.skipTest(f"no display: {e}")
         root, ui, errors = self.app.root, self.app.ui, []
-        self.addCleanup(root.destroy)
+
+        def close():
+            for job in root.tk.splitlist(root.tk.call("after", "info")):
+                root.tk.call("after", "cancel", job)
+            root.update_idletasks()
+            root.destroy()
+        self.addCleanup(close)
         root.report_callback_exception = lambda *a: errors.append(a[1])
+        if visible:
+            self.app._window_visible = lambda: True
+            self.app.refresh_targets_tree()
+        return root, ui, errors
+
+    def test_one_product_is_always_selected(self):
+        for pid in "abc":
+            self.add(pid, hotline(pid))
+        _root, ui, _errors = self.open_window(visible=True)
+        app, tree = self.app, self.app.targets_tree
+        app.ask_yes_no = lambda *_a, **_k: True
+        selected = lambda: (app._selected_product() or {}).get("id")  # noqa: E731
+        self.assertEqual("a", selected())
+        tree.selection_set("b")
+        self.assertEqual("b", selected())
+        self.assertEqual("Product-b", ui.d_title.cget("text"))
+
+        # A search that hides the selected product leaves it open on the right.
+        app.product_search_var.set("product-c")
+        app.refresh_targets_tree()
+        self.assertEqual(("c",), tree.get_children())
+        self.assertEqual("b", selected())
+        app.product_search_var.set("")
+        app.refresh_targets_tree()
+
+        app.ui_remove_target()
+        self.assertEqual("c", selected())  # the next one takes its place
+        app.ui_remove_target()
+        self.assertEqual("a", selected())
+        self.assertEqual("", ui.d_empty.winfo_manager())
+        app.ui_remove_target()
+        self.assertIsNone(selected())
+        self.assertEqual("place", ui.d_empty.winfo_manager())
+
+    def test_filter_of_a_folder_that_is_gone_is_dropped(self):
+        self.add("a", hotline("a"), folder="Audio")
+        self.add("b", hotline("b"))
+        _root, ui, _errors = self.open_window(visible=True)
+        self.app.product_folder_var.set("Audio")
+        self.assertEqual(("a",), self.app.targets_tree.get_children())
+        self.assertEqual("Audio", ui.filter_text.cget("text"))
+        self.app.products_data[0]["folder"] = ""
+        self.app.refresh_targets_tree()
+        self.assertEqual(("a", "b"), self.app.targets_tree.get_children())
+        self.assertEqual("", ui.filter_bar.winfo_manager())
+
+    def test_new_link_asks_only_when_it_may_be_the_missing_second_site(self):
+        self.add("a", hotline("a"))
+        self.open_window(visible=True)
+        app, asked = self.app, []
+        app.ask_yes_no = lambda text, **_k: asked.append(text) or True
+        app.show_message = lambda text, **_k: self.fail(text)
+        app.new_target_url_var.set(hotline("second-thing"))
+        app.ui_add_target()
+        self.assertEqual([], asked)
+        self.assertEqual(2, len(app.products_data))
+        self.assertNotEqual("a", app._selected_product()["id"])  # the new one is open
+        app.targets_tree.selection_set("a")
+        app.new_target_url_var.set(ekatalog("OTHER-NAME"))
+        app.ui_add_target()
+        self.assertEqual(1, len(asked))
+        self.assertEqual(["hotline", "ekatalog"], [t["source"] for t in app._product_targets("a")])
+
+    def test_list_and_details_show_the_state_of_a_product(self):
+        self.prices[hotline("a")] = [(f"Shop{i}", 1000 + i * 10) for i in range(9)]
+        self.prices[hotline("b")] = RuntimeError("no offers were found")
+        self.prices[hotline("c")] = 500
+        self.add("a", hotline("a"), target_price=900)
+        self.add("b", hotline("b"))
+        self.add("c", hotline("c"), notify=False)
+        self.app.settings["top_n"] = 9
+        self.check()
+        self.app.settings["products"][2]["enabled"] = False
+        root, ui, errors = self.open_window(visible=True)
+        rows = {r["id"]: r for r in self.app.targets_tree.rows}
+        self.assertEqual(("1 000 грн", "Shop0, " + m.source_label("hotline")), (rows["a"]["price"], rows["a"]["sub"]))
+        self.assertTrue(rows["b"]["sub"].startswith("Problem: Hotline"), rows["b"]["sub"])
+        self.assertEqual("Paused · alerts off", rows["c"]["sub"])
+
+        self.assertEqual(("1 000 грн", "900 грн", "100 грн to go"), tuple(ui.d_vars[k].get() for k in ("best", "target", "target_sub")))
+        self.assertEqual(6, len(ui.d_offers.rows))
+        self.assertEqual("Show all 9 offers", ui.d_all_offers.cget("text"))
+        ui._toggle_offers()
+        self.assertEqual(9, len(ui.d_offers.rows))
+        self.assertEqual("+80", ui.d_offers.rows[-1]["cells"][3][0])
+        self.assertEqual("", ui.d_paused.winfo_manager())
+
+        ui.show_details("b")
+        self.assertIn("no offers", ui.d_sources.rows[0]["note"][0])
+        ui.show_details("c")
+        self.assertEqual("grid", ui.d_paused.winfo_manager())
+        self.assertEqual("Alerts are off", ui.d_rules.rows[0]["cells"][0][0])
+        self.app.ui_toggle_target()
+        self.assertEqual("", ui.d_paused.winfo_manager())
+        root.update_idletasks()
+        self.assertEqual([], errors)
+
+    def test_names_in_the_chart_never_cover_a_line(self):
+        root, ui, _errors = self.open_window()
+        plot = (60, 24, 760, 300)
+        straight = lambda y: [(x, y) for x in range(60, 761, 10)]  # noqa: E731
+        wave = [(x, 160 + 40 * m.pm_ui.math.sin(x / 60)) for x in range(60, 761, 5)]
+        for name, curves, beside in (
+            ("apart", {"hotline": straight(200), "ekatalog": straight(120)}, True),
+            ("wave", {"hotline": wave, "ekatalog": [(x, y - 45) for x, y in wave]}, True),
+            ("on top of each other", {"hotline": straight(200), "ekatalog": straight(200)}, True),
+            ("three points at the edge", {"hotline": [(700, 100), (730, 110), (760, 90)]}, False),
+        ):
+            with self.subTest(name):
+                canvas = m.tk.Canvas(root)
+                ui._label_lines(canvas, curves, plot, None)
+                boxes = [canvas.bbox(i) for i in canvas.find_withtag("name") if canvas.type(i) == "text"]
+                self.assertEqual(len(curves), len(boxes))
+                self.assertEqual(beside, all(b[1] > 20 for b in boxes))
+                for x0, y0, x1, y1 in boxes if beside else ():
+                    for curve in curves.values():
+                        self.assertFalse([1 for x, y in curve if x0 <= x <= x1 and y0 + 2 <= y <= y1 - 2])
+
+    def test_arrow_keys_keep_the_whole_selected_row_in_view(self):
+        for i in range(40):
+            self.add(f"p{i:02}", hotline(f"p{i:02}"))
+        _root, ui, errors = self.open_window(visible=True)
+        rows = ui.product_list
+        rows.unbind("<<TreeviewSelect>>")  # the list alone: the right side need not follow 165 key presses
+        row, canvas = m.pm_ui.px(rows.ROW), rows.canvas
+        canvas.winfo_width = lambda: 400
+        for height in (500, 808, 811):
+            canvas.winfo_height = lambda height=height: height
+            rows._draw()
+            for step in [1] * 30 + [-1] * 25:
+                rows._move(step)
+                top = rows.index(rows.selection()[0]) * row - canvas.canvasy(0)
+                self.assertTrue(0 <= top <= height - row, (height, rows.selection(), top))
+        self.assertEqual([], errors)
+
+    def test_long_names_are_shortened_to_the_free_space(self):
+        root, _ui, _errors = self.open_window()
+        font = m.pm_ui.font_of(root, 11, "bold")
+        self.assertEqual("Short", m.pm_ui.fit_text(font, "Short", 400))
+        cut = m.pm_ui.fit_text(font, "A very long product name " * 5, 200)
+        self.assertTrue(cut.endswith("…") and font.measure(cut) <= 200)
+
+    def test_chart_steps_are_whole_prices(self):
+        for lo, hi in ((447, 456), (44900, 47700), (10, 14), (99_000, 143_000)):
+            ticks = m.pm_ui.nice_ticks(lo, hi, 5)
+            self.assertTrue(all(float(v).is_integer() for v in ticks), ticks)
+            self.assertTrue(ticks[0] <= lo and ticks[-1] >= hi and len(ticks) <= 8, ticks)
+
+    def test_pages_are_built_later_without_losing_anything(self):
+        self.add("a", hotline("a"))
+        self.app.settings.update(interval_minutes=42, telegram_bot_token="1:keep", quiet_hours_start="21:15")
+        root, ui, errors = self.open_window()
         self.assertEqual({"products"}, set(ui.pages))
 
         # Saving works before the Settings page was ever opened.
@@ -677,13 +836,13 @@ class WindowTests(AppTest):
         # A page opened while it is being prepared is not built twice, and preparing changes nothing on screen.
         steps = ui._prepare_pages()
         next(steps)
-        ui.show_details("a")
-        self.assertEqual({"products", "details"}, set(ui.pages))
+        ui.show_page("settings")
+        self.assertEqual({"products", "settings"}, set(ui.pages))
         ui.show_page("products")
         for _ in steps:
             pass
-        self.assertEqual({"products", "details", "activity", "settings"}, set(ui.pages))
-        self.assertEqual(4, len(ui._holder.winfo_children()))
+        self.assertEqual({"products", "activity", "settings"}, set(ui.pages))
+        self.assertEqual(3, len(ui._holder.winfo_children()))
         self.assertEqual("products", ui.page)
         self.assertIs(ui.pages["products"], root.nametowidget(root.tk.splitlist(root.tk.call("winfo", "children", ui._holder))[-1]))
         for name in ("settings", "activity", "products"):

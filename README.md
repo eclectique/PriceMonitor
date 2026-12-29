@@ -10,13 +10,9 @@ A Windows desktop app that watches product prices on **Hotline.ua** and **E-Kata
 
 ## Screenshots
 
-**All products at a glance** — lowest price, best shop and 24-hour change
+**Products** — the list on the left; price history, target price and the cheapest offers of the selected product on the right
 
-![Products page: tracked products with lowest price, best offer and 24-hour change](docs/images/products.png)
-
-**Product page** — price history, target price and the cheapest offers
-
-![Product page: price history chart, target price and cheapest offers](docs/images/details.png)
+![Products page: list of tracked products beside the selected product's price, chart, offers and alerts](docs/images/products.png)
 
 | Alerts & activity | Settings |
 | --- | --- |
